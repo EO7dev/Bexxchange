@@ -1,0 +1,567 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private student or administrator account record isolated from public marketplace queries.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "campusHub": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["student", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "campusHub", "role", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator access record checked by Firestore security rules.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "SellerPayoutProfile": {
+      "title": "SellerPayoutProfile",
+      "description": "Private NUBAN payout bank profile isolated to the seller and verified admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bankName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "bankCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 20
+        },
+        "accountNumberMasked": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 20
+        },
+        "accountName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "recipientCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 80
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "bankName", "bankCode", "accountNumberMasked", "accountName", "recipientCode", "updatedAt"]
+    },
+    "EscrowPin": {
+      "title": "EscrowPin",
+      "description": "Private 6-digit handoff PIN readable exclusively by the buyer until shared at handoff.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "buyerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pin": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["orderId", "buyerId", "sellerId", "pin", "createdAt"]
+    },
+    "Listing": {
+      "title": "Listing",
+      "description": "Lightweight student marketplace item holding 1 cover thumbnail for fast catalog pagination and manual admin quality verification.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 90
+        },
+        "price": {
+          "type": "number"
+        },
+        "originalRetailPrice": {
+          "type": "number"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Electronics",
+            "Course Books",
+            "Dorm & Desk",
+            "Furniture & Bedding",
+            "Bikes & Mobility",
+            "Appliances & Kitchen",
+            "Lab & Tools",
+            "Instruments",
+            "Sports & Fitness",
+            "Fashion & Accessories",
+            "Other"
+          ]
+        },
+        "conditionGrade": {
+          "type": "string",
+          "enum": ["Mint", "Excellent", "Good", "Fair"]
+        },
+        "pickupLocation": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "allowLocalDelivery": {
+          "type": "boolean"
+        },
+        "deliveryFee": {
+          "type": "number"
+        },
+        "images": {
+          "type": "array",
+          "description": "1 compact cover thumbnail URI (up to 6 for legacy items); full gallery is lazy-loaded from listingMedia."
+        },
+        "shortSummary": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 140
+        },
+        "fullDetails": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 2500
+        },
+        "sellerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending_review", "verified", "rejected", "reserved", "sold"]
+        },
+        "inspectionNotes": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "inspectionChecklist": {
+          "type": "array",
+          "description": "Dynamic list of 0-8 product-specific physical inspection checks."
+        },
+        "inspectorName": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "buyerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "buyerName": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "price",
+        "originalRetailPrice",
+        "category",
+        "conditionGrade",
+        "pickupLocation",
+        "images",
+        "shortSummary",
+        "fullDetails",
+        "sellerId",
+        "sellerName",
+        "status",
+        "inspectionNotes",
+        "inspectionChecklist",
+        "inspectorName",
+        "buyerId",
+        "buyerName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Escrow payment, fulfillment, and handoff record for a verified listing.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listingTitle": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 90
+        },
+        "price": {
+          "type": "number"
+        },
+        "pickupLocation": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "conditionGrade": {
+          "type": "string",
+          "enum": ["Mint", "Excellent", "Good", "Fair"]
+        },
+        "sellerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "buyerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "buyerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "status": {
+          "type": "string",
+          "enum": ["reserved", "completed", "cancelled"]
+        },
+        "meetupWindow": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "fulfillmentMethod": {
+          "type": "string",
+          "enum": ["hub_pickup", "local_delivery"]
+        },
+        "deliveryAddress": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "itemAmount": {
+          "type": "number"
+        },
+        "deliveryFee": {
+          "type": "number"
+        },
+        "sellerCommission": {
+          "type": "number"
+        },
+        "netSellerPayout": {
+          "type": "number"
+        },
+        "escrowStatus": {
+          "type": "string",
+          "enum": ["awaiting_payment", "funded", "ready_for_pickup", "out_for_delivery", "handoff_confirmed", "released", "disputed", "refunded"]
+        },
+        "paymentProvider": {
+          "type": "string",
+          "enum": ["paystack", "test_escrow"]
+        },
+        "paymentReference": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "handoffPinHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "transferReference": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "refundReference": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "disputeReason": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "disputeNotes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "escrowStageUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "listingId",
+        "listingTitle",
+        "price",
+        "pickupLocation",
+        "conditionGrade",
+        "sellerId",
+        "sellerName",
+        "buyerId",
+        "buyerName",
+        "status",
+        "meetupWindow",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ListingQuestion": {
+      "title": "ListingQuestion",
+      "description": "Contact-filtered pre-purchase Q&A thread on verified marketplace listings.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "askerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "askerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "question": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 300
+        },
+        "answer": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "answeredAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "listingId",
+        "sellerId",
+        "askerId",
+        "askerName",
+        "question",
+        "answer",
+        "createdAt"
+      ]
+    },
+    "ListingMedia": {
+      "title": "ListingMedia",
+      "description": "Lazy-loaded 2-6 high-resolution inspection photos separated from catalog list queries for 45k scalability.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "images": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "listingId",
+        "sellerId",
+        "images",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student and admin account metadata, readable only by the owner or an admin."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin allowlist records."
+    },
+    "/sellerPayouts/{userId}": {
+      "schema": { "$ref": "#/entities/SellerPayoutProfile" },
+      "description": "Private seller NUBAN bank payout profile isolated to owner and admins."
+    },
+    "/escrowPins/{orderId}": {
+      "schema": { "$ref": "#/entities/EscrowPin" },
+      "description": "Buyer-private 6-digit handoff PIN for verified escrow release."
+    },
+    "/listings/{listingId}": {
+      "schema": { "$ref": "#/entities/Listing" },
+      "description": "Lightweight marketplace listings with cover thumbnail, natural condition grades, pickup locations, local delivery options, and admin inspection details."
+    },
+    "/listingMedia/{listingId}": {
+      "schema": { "$ref": "#/entities/ListingMedia" },
+      "description": "Lazy-loaded 2-6 photo gallery per listing, blocked from list scraping."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Atomic escrow orders tied to verified listings."
+    },
+    "/listingQuestions/{questionId}": {
+      "schema": { "$ref": "#/entities/ListingQuestion" },
+      "description": "Anti-bypass pre-purchase Q&A messages for verified listings."
+    }
+  }
+}

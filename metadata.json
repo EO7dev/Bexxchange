@@ -1,0 +1,6 @@
+{
+  "name": "QuadExchange",
+  "description": "Verified student marketplace where campus admins manually inspect and grade used items before buyers purchase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

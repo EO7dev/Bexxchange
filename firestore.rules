@@ -1,0 +1,598 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdminEmail() {
+      return isVerifiedUser() && request.auth.token.email == 'seanorugbo4@gmail.com';
+    }
+
+    function isAdmin() {
+      return isAdminEmail() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function hasNoOffPlatformContact(text) {
+      return !text.matches('.*https?://.*')
+        && !text.matches('.*www\\..*')
+        && !text.matches('.*[0-9]{10,}.*')
+        && !text.matches('.*@[a-zA-Z0-9._-]+.*');
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'campusHub', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'campusHub', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.campusHub is string && data.campusHub.size() <= 160
+        && data.role in ['student', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidSellerPayout(data) {
+      return data.keys().hasAll(['uid', 'bankName', 'bankCode', 'accountNumberMasked', 'accountName', 'recipientCode', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'bankName', 'bankCode', 'accountNumberMasked', 'accountName', 'recipientCode', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.bankName is string && data.bankName.size() >= 2 && data.bankName.size() <= 100
+        && data.bankCode is string && data.bankCode.size() >= 2 && data.bankCode.size() <= 20
+        && data.accountNumberMasked is string && data.accountNumberMasked.size() >= 4 && data.accountNumberMasked.size() <= 20
+        && data.accountName is string && data.accountName.size() >= 2 && data.accountName.size() <= 120
+        && data.recipientCode is string && data.recipientCode.size() >= 3 && data.recipientCode.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEscrowPin(data) {
+      return data.keys().hasAll(['orderId', 'buyerId', 'sellerId', 'pin', 'createdAt'])
+        && data.keys().hasOnly(['orderId', 'buyerId', 'sellerId', 'pin', 'createdAt'])
+        && isValidId(data.orderId)
+        && isValidId(data.buyerId)
+        && isValidId(data.sellerId)
+        && data.pin is string && data.pin.size() == 6
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChecklistItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'label', 'guidance', 'passed'])
+        && item.keys().hasOnly(['id', 'label', 'guidance', 'passed'])
+        && item.id is string && item.id.size() >= 1 && item.id.size() <= 128
+        && item.label is string && item.label.size() >= 3 && item.label.size() <= 160
+        && item.guidance is string && item.guidance.size() <= 240
+        && item.passed is bool;
+    }
+
+    function isValidChecklist(checklist) {
+      return checklist is list
+        && checklist.size() <= 8
+        && (checklist.size() < 1 || isValidChecklistItem(checklist[0]))
+        && (checklist.size() < 2 || isValidChecklistItem(checklist[1]))
+        && (checklist.size() < 3 || isValidChecklistItem(checklist[2]))
+        && (checklist.size() < 4 || isValidChecklistItem(checklist[3]))
+        && (checklist.size() < 5 || isValidChecklistItem(checklist[4]))
+        && (checklist.size() < 6 || isValidChecklistItem(checklist[5]))
+        && (checklist.size() < 7 || isValidChecklistItem(checklist[6]))
+        && (checklist.size() < 8 || isValidChecklistItem(checklist[7]));
+    }
+
+    function isSafeImageUri(img) {
+      return img is string
+        && img.size() >= 1
+        && img.size() <= 165000
+        && (
+          img.matches('^/src/assets/images/[a-zA-Z0-9._-]+\\.(jpg|jpeg|png|webp)$')
+          || img.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        );
+    }
+
+    function isValidPhotoList(images) {
+      return images is list
+        && images.size() >= 1
+        && images.size() <= 6
+        && isSafeImageUri(images[0])
+        && (images.size() < 2 || isSafeImageUri(images[1]))
+        && (images.size() < 3 || isSafeImageUri(images[2]))
+        && (images.size() < 4 || isSafeImageUri(images[3]))
+        && (images.size() < 5 || isSafeImageUri(images[4]))
+        && (images.size() < 6 || isSafeImageUri(images[5]));
+    }
+
+    function isValidMediaGallery(images) {
+      return images is list
+        && images.size() >= 2
+        && images.size() <= 6
+        && isSafeImageUri(images[0])
+        && isSafeImageUri(images[1])
+        && (images.size() < 3 || isSafeImageUri(images[2]))
+        && (images.size() < 4 || isSafeImageUri(images[3]))
+        && (images.size() < 5 || isSafeImageUri(images[4]))
+        && (images.size() < 6 || isSafeImageUri(images[5]));
+    }
+
+    function isValidListingMedia(data) {
+      return data.keys().hasAll(['id', 'listingId', 'sellerId', 'images', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'listingId', 'sellerId', 'images', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.listingId)
+        && isValidId(data.sellerId)
+        && isValidMediaGallery(data.images)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidListing(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'price', 'originalRetailPrice', 'category', 'conditionGrade',
+          'pickupLocation', 'images', 'shortSummary', 'fullDetails', 'sellerId',
+          'sellerName', 'status', 'inspectionNotes', 'inspectionChecklist',
+          'inspectorName', 'buyerId', 'buyerName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'price', 'originalRetailPrice', 'category', 'conditionGrade',
+          'pickupLocation', 'allowLocalDelivery', 'deliveryFee', 'images', 'shortSummary',
+          'fullDetails', 'sellerId', 'sellerName', 'status', 'inspectionNotes',
+          'inspectionChecklist', 'inspectorName', 'buyerId', 'buyerName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 90
+        && (data.price is int || data.price is float) && data.price > 0 && data.price <= 50000000
+        && (data.originalRetailPrice is int || data.originalRetailPrice is float) && data.originalRetailPrice >= 0 && data.originalRetailPrice <= 50000000
+        && data.category in ['Electronics', 'Course Books', 'Dorm & Desk', 'Furniture & Bedding', 'Bikes & Mobility', 'Appliances & Kitchen', 'Lab & Tools', 'Instruments', 'Sports & Fitness', 'Fashion & Accessories', 'Other']
+        && data.conditionGrade in ['Mint', 'Excellent', 'Good', 'Fair']
+        && data.pickupLocation is string && data.pickupLocation.size() >= 2 && data.pickupLocation.size() <= 160
+        && (!('allowLocalDelivery' in data) || data.allowLocalDelivery is bool)
+        && (!('deliveryFee' in data) || ((data.deliveryFee is int || data.deliveryFee is float) && data.deliveryFee >= 0 && data.deliveryFee <= 100000))
+        && isValidPhotoList(data.images)
+        && data.shortSummary is string && data.shortSummary.size() >= 5 && data.shortSummary.size() <= 140
+        && data.fullDetails is string && data.fullDetails.size() >= 10 && data.fullDetails.size() <= 2500
+        && isValidId(data.sellerId)
+        && data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 50
+        && data.status in ['pending_review', 'verified', 'rejected', 'reserved', 'sold']
+        && data.inspectionNotes is string && data.inspectionNotes.size() <= 1500
+        && isValidChecklist(data.inspectionChecklist)
+        && data.inspectorName is string && data.inspectorName.size() <= 60
+        && data.buyerId is string && data.buyerId.size() <= 128
+        && data.buyerName is string && data.buyerName.size() <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'id', 'listingId', 'listingTitle', 'price', 'pickupLocation',
+          'conditionGrade', 'sellerId', 'sellerName', 'buyerId', 'buyerName',
+          'status', 'meetupWindow', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'listingId', 'listingTitle', 'price', 'pickupLocation',
+          'conditionGrade', 'sellerId', 'sellerName', 'buyerId', 'buyerName',
+          'status', 'meetupWindow', 'fulfillmentMethod', 'deliveryAddress',
+          'itemAmount', 'deliveryFee', 'sellerCommission', 'netSellerPayout',
+          'escrowStatus', 'paymentProvider', 'paymentReference', 'handoffPinHash',
+          'transferReference', 'refundReference', 'disputeReason', 'disputeNotes',
+          'escrowStageUpdatedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.listingId)
+        && data.listingTitle is string && data.listingTitle.size() >= 3 && data.listingTitle.size() <= 90
+        && (data.price is int || data.price is float) && data.price > 0 && data.price <= 60000000
+        && data.pickupLocation is string && data.pickupLocation.size() >= 2 && data.pickupLocation.size() <= 160
+        && data.conditionGrade in ['Mint', 'Excellent', 'Good', 'Fair']
+        && isValidId(data.sellerId)
+        && data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 50
+        && isValidId(data.buyerId)
+        && data.buyerName is string && data.buyerName.size() >= 1 && data.buyerName.size() <= 50
+        && data.status in ['reserved', 'completed', 'cancelled']
+        && data.meetupWindow is string && data.meetupWindow.size() >= 2 && data.meetupWindow.size() <= 80
+        && (!('fulfillmentMethod' in data) || data.fulfillmentMethod in ['hub_pickup', 'local_delivery'])
+        && (!('deliveryAddress' in data) || (data.deliveryAddress is string && data.deliveryAddress.size() <= 200))
+        && (!('itemAmount' in data) || ((data.itemAmount is int || data.itemAmount is float) && data.itemAmount > 0 && data.itemAmount <= 50000000))
+        && (!('deliveryFee' in data) || ((data.deliveryFee is int || data.deliveryFee is float) && data.deliveryFee >= 0 && data.deliveryFee <= 100000))
+        && (!('sellerCommission' in data) || ((data.sellerCommission is int || data.sellerCommission is float) && data.sellerCommission >= 0 && data.sellerCommission <= 10000000))
+        && (!('netSellerPayout' in data) || ((data.netSellerPayout is int || data.netSellerPayout is float) && data.netSellerPayout >= 0 && data.netSellerPayout <= 50000000))
+        && (!('escrowStatus' in data) || data.escrowStatus in ['awaiting_payment', 'funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed', 'released', 'disputed', 'refunded'])
+        && (!('paymentProvider' in data) || data.paymentProvider in ['paystack', 'test_escrow'])
+        && (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 120))
+        && (!('handoffPinHash' in data) || (data.handoffPinHash is string && data.handoffPinHash.size() <= 128))
+        && (!('transferReference' in data) || (data.transferReference is string && data.transferReference.size() <= 120))
+        && (!('refundReference' in data) || (data.refundReference is string && data.refundReference.size() <= 120))
+        && (!('disputeReason' in data) || (data.disputeReason is string && data.disputeReason.size() <= 120))
+        && (!('disputeNotes' in data) || (data.disputeNotes is string && data.disputeNotes.size() <= 1000))
+        && (!('escrowStageUpdatedAt' in data) || data.escrowStageUpdatedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function expectedOrderDeliveryFee(orderData, listingData) {
+      return orderData.fulfillmentMethod == 'local_delivery'
+        ? (('deliveryFee' in listingData && listingData.deliveryFee > 0) ? listingData.deliveryFee : 3500)
+        : 0;
+    }
+
+    function isOrderMatchingListing(orderData, listingData) {
+      return listingData.status == 'verified'
+        && listingData.sellerId == orderData.sellerId
+        && listingData.conditionGrade == orderData.conditionGrade
+        && listingData.pickupLocation == orderData.pickupLocation
+        && (!('fulfillmentMethod' in orderData) || orderData.fulfillmentMethod == 'hub_pickup' || !('allowLocalDelivery' in listingData) || listingData.allowLocalDelivery == true)
+        && (!('itemAmount' in orderData) || orderData.itemAmount == listingData.price)
+        && (!('deliveryFee' in orderData) || orderData.deliveryFee == expectedOrderDeliveryFee(orderData, listingData))
+        && (!('itemAmount' in orderData) || orderData.price == orderData.itemAmount + (('deliveryFee' in orderData) ? orderData.deliveryFee : 0))
+        && (!('sellerCommission' in orderData) || (orderData.sellerCommission >= (orderData.itemAmount * 5 - 50) / 100 && orderData.sellerCommission <= (orderData.itemAmount * 5 + 50) / 100))
+        && (!('netSellerPayout' in orderData) || orderData.netSellerPayout == orderData.itemAmount - (('sellerCommission' in orderData) ? orderData.sellerCommission : 0));
+    }
+
+    function isValidListingQuestion(data) {
+      return data.keys().hasAll(['id', 'listingId', 'sellerId', 'askerId', 'askerName', 'question', 'answer', 'createdAt'])
+        && data.keys().hasOnly(['id', 'listingId', 'sellerId', 'askerId', 'askerName', 'question', 'answer', 'createdAt', 'answeredAt'])
+        && isValidId(data.id)
+        && isValidId(data.listingId)
+        && isValidId(data.sellerId)
+        && isValidId(data.askerId)
+        && data.askerName is string && data.askerName.size() >= 1 && data.askerName.size() <= 50
+        && data.question is string && data.question.size() >= 5 && data.question.size() <= 300
+        && data.answer is string && data.answer.size() <= 500
+        && data.createdAt is timestamp
+        && (!('answeredAt' in data) || data.answeredAt is timestamp);
+    }
+
+    // --- Collection Rules ---
+    match /test/connection {
+      allow get: if true;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdminEmail();
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && (incoming().role == 'student' || (isAdminEmail() && incoming().role == 'admin'))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'campusHub', 'updatedAt']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'campusHub', 'role', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdminEmail();
+      allow create: if isValidId(adminId)
+        && isAdminEmail()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == adminId
+        && incoming().grantedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(adminId) && isAdminEmail();
+    }
+
+    match /sellerPayouts/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdminEmail();
+      allow create, update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidSellerPayout(incoming())
+        && incoming().uid == userId
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    match /escrowPins/{orderId} {
+      allow get: if isValidId(orderId) && isVerifiedUser() && existing().buyerId == request.auth.uid;
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidEscrowPin(incoming())
+        && incoming().orderId == orderId
+        && incoming().buyerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /listings/{listingId} {
+      allow get: if isValidId(listingId) && (
+        existing().status in ['verified', 'reserved', 'sold']
+        || (isSignedIn() && existing().sellerId == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if resource.data.status in ['verified', 'reserved', 'sold']
+        || (isSignedIn() && resource.data.sellerId == request.auth.uid)
+        || isAdminEmail();
+      allow create: if isVerifiedUser()
+        && isValidId(listingId)
+        && isValidListing(incoming())
+        && incoming().id == listingId
+        && hasNoOffPlatformContact(incoming().title)
+        && hasNoOffPlatformContact(incoming().shortSummary)
+        && hasNoOffPlatformContact(incoming().fullDetails)
+        && (
+          isAdmin()
+          || (
+            incoming().sellerId == request.auth.uid
+            && incoming().status == 'pending_review'
+            && incoming().inspectionNotes == ''
+            && incoming().inspectorName == ''
+            && incoming().buyerId == ''
+            && incoming().buyerName == ''
+            && incoming().inspectionChecklist.size() == 0
+          )
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(listingId)
+        && isValidListing(incoming())
+        && incoming().id == existing().id
+        && incoming().sellerId == existing().sellerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Admin Manual Inspection & Quality Verification (requires verified seller NUBAN before going live)
+          (isAdmin()
+            && (incoming().status != 'verified' || exists(/databases/$(database)/documents/sellerPayouts/$(existing().sellerId)))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'conditionGrade', 'inspectionNotes', 'inspectionChecklist',
+              'inspectorName', 'buyerId', 'buyerName', 'updatedAt'
+            ]))
+          ||
+          // Action 2: Seller revises listing while pending or rejected (resets to pending_review)
+          (existing().sellerId == request.auth.uid
+            && existing().status in ['pending_review', 'rejected']
+            && incoming().status == 'pending_review'
+            && hasNoOffPlatformContact(incoming().title)
+            && hasNoOffPlatformContact(incoming().shortSummary)
+            && hasNoOffPlatformContact(incoming().fullDetails)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'price', 'originalRetailPrice', 'category', 'conditionGrade',
+              'pickupLocation', 'allowLocalDelivery', 'deliveryFee', 'images',
+              'shortSummary', 'fullDetails', 'status', 'updatedAt'
+            ]))
+          ||
+          // Action 3: Buyer reserves / funds escrow on a verified listing (cannot reserve own listing)
+          (existing().status == 'verified'
+            && existing().sellerId != request.auth.uid
+            && incoming().status == 'reserved'
+            && incoming().buyerId == request.auth.uid
+            && incoming().buyerName.size() >= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'buyerId', 'buyerName', 'updatedAt'
+            ]))
+          ||
+          // Action 4: Buyer, Seller, or Admin (releasing escrow) marks reserved item as sold
+          (existing().status == 'reserved'
+            && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid || isAdmin())
+            && incoming().status == 'sold'
+            && incoming().buyerId == existing().buyerId
+            && incoming().buyerName == existing().buyerName
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          ||
+          // Action 5: Buyer, Seller, or Admin (refunding escrow) cancels reservation (returns to verified)
+          (existing().status == 'reserved'
+            && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid || isAdmin())
+            && incoming().status == 'verified'
+            && incoming().buyerId == ''
+            && incoming().buyerName == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'buyerId', 'buyerName', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(listingId) && (
+        isAdmin()
+        || (existing().sellerId == request.auth.uid && existing().status in ['pending_review', 'rejected'])
+      );
+    }
+
+    match /listingMedia/{listingId} {
+      allow get: if isValidId(listingId) && (
+        (isSignedIn() && resource != null && resource.data.sellerId == request.auth.uid)
+        || isAdmin()
+        || (
+          exists(/databases/$(database)/documents/listings/$(listingId)) &&
+          get(/databases/$(database)/documents/listings/$(listingId)).data.status in ['verified', 'reserved', 'sold']
+        )
+      );
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(listingId)
+        && isValidListingMedia(incoming())
+        && incoming().id == listingId
+        && incoming().listingId == listingId
+        && (isAdmin() || incoming().sellerId == request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/listings/$(listingId))
+        && getAfter(/databases/$(database)/documents/listings/$(listingId)).data.sellerId == incoming().sellerId;
+      allow update: if isVerifiedUser()
+        && isValidId(listingId)
+        && isValidListingMedia(incoming())
+        && incoming().id == existing().id
+        && incoming().listingId == existing().listingId
+        && incoming().sellerId == existing().sellerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['images', 'updatedAt'])
+        && (
+          isAdmin()
+          || (
+            existing().sellerId == request.auth.uid
+            && exists(/databases/$(database)/documents/listings/$(listingId))
+            && get(/databases/$(database)/documents/listings/$(listingId)).data.status in ['pending_review', 'rejected']
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(listingId) && (
+        isAdmin()
+        || (
+          existing().sellerId == request.auth.uid
+          && (
+            !exists(/databases/$(database)/documents/listings/$(listingId))
+            || get(/databases/$(database)/documents/listings/$(listingId)).data.status in ['pending_review', 'rejected']
+          )
+        )
+      );
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isSignedIn() && (
+        existing().buyerId == request.auth.uid
+        || existing().sellerId == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.buyerId == request.auth.uid
+        || resource.data.sellerId == request.auth.uid
+        || isAdminEmail()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().id == orderId
+        && incoming().buyerId == request.auth.uid
+        && incoming().buyerId != incoming().sellerId
+        && incoming().status == 'reserved'
+        && (!('escrowStatus' in incoming()) || (incoming().escrowStatus == 'funded' && 'paymentReference' in incoming() && incoming().paymentReference is string && incoming().paymentReference.size() >= 6))
+        && (!('transferReference' in incoming()) || incoming().transferReference == '')
+        && (!('refundReference' in incoming()) || incoming().refundReference == '')
+        && (!('escrowStageUpdatedAt' in incoming()) || incoming().escrowStageUpdatedAt == request.time)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/listings/$(incoming().listingId))
+        && isOrderMatchingListing(incoming(), get(/databases/$(database)/documents/listings/$(incoming().listingId)).data)
+        && getAfter(/databases/$(database)/documents/listings/$(incoming().listingId)).data.status == 'reserved'
+        && getAfter(/databases/$(database)/documents/listings/$(incoming().listingId)).data.buyerId == request.auth.uid;
+      allow update: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().id == existing().id
+        && incoming().listingId == existing().listingId
+        && incoming().buyerId == existing().buyerId
+        && incoming().sellerId == existing().sellerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Admin manages escrow fulfillment, dispute resolution, refunds, and payout release
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'escrowStatus', 'transferReference', 'refundReference',
+            'disputeReason', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'
+          ]))
+          ||
+          (
+            !(existing().status in ['completed', 'cancelled'])
+            && (!('escrowStatus' in existing()) || !(existing().escrowStatus in ['released', 'refunded']))
+            && (
+              // Buyer confirms physical receipt of local delivery (does NOT release funds directly; marks handoff_confirmed)
+              (existing().buyerId == request.auth.uid
+                && 'escrowStatus' in existing()
+                && existing().escrowStatus == 'out_for_delivery'
+                && incoming().escrowStatus == 'handoff_confirmed'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['escrowStatus', 'escrowStageUpdatedAt', 'updatedAt']))
+              ||
+              // Buyer freezes escrow by reporting an issue / opening dispute before payout release
+              (existing().buyerId == request.auth.uid
+                && 'escrowStatus' in existing()
+                && existing().escrowStatus in ['funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed']
+                && incoming().escrowStatus == 'disputed'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'escrowStatus', 'disputeReason', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'
+                ]))
+              ||
+              // Legacy non-escrow orders without escrowStatus
+              (existing().status == 'reserved'
+                && !('escrowStatus' in existing())
+                && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid)
+                && incoming().status in ['completed', 'cancelled']
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            )
+          )
+        );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    match /listingQuestions/{questionId} {
+      allow get: if isValidId(questionId) && resource.data.listingId is string;
+      allow list: if resource.data.listingId is string;
+      allow create: if isVerifiedUser()
+        && isValidId(questionId)
+        && isValidListingQuestion(incoming())
+        && incoming().id == questionId
+        && incoming().askerId == request.auth.uid
+        && incoming().askerId != incoming().sellerId
+        && incoming().answer == ''
+        && !('answeredAt' in incoming())
+        && hasNoOffPlatformContact(incoming().question)
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/listings/$(incoming().listingId))
+        && get(/databases/$(database)/documents/listings/$(incoming().listingId)).data.status == 'verified'
+        && get(/databases/$(database)/documents/listings/$(incoming().listingId)).data.sellerId == incoming().sellerId;
+      allow update: if isVerifiedUser()
+        && isValidId(questionId)
+        && isValidListingQuestion(incoming())
+        && (existing().sellerId == request.auth.uid || isAdmin())
+        && existing().answer == ''
+        && incoming().answer.size() >= 2
+        && hasNoOffPlatformContact(incoming().answer)
+        && incoming().answeredAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'answeredAt']);
+      allow delete: if isVerifiedUser() && isValidId(questionId) && (
+        isAdmin() || existing().askerId == request.auth.uid
+      );
+    }
+  }
+}
