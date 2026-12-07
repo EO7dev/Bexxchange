@@ -3,11 +3,22 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { CoreFulfillmentMethod } from './escrowCore.ts';
 
+export class SecurityStoreUnavailableError extends Error {
+  readonly statusCode = 503;
+
+  constructor(message = 'Distributed security store unavailable. Retry shortly.') {
+    super(message);
+    this.name = 'SecurityStoreUnavailableError';
+  }
+}
+
 export interface WebhookEventRecord {
   event: string;
   reference: string;
   status: string;
+  currency?: string;
   amountKobo?: number;
+  eventId?: string;
   receivedAtMs: number;
 }
 
@@ -27,6 +38,15 @@ export interface PinFailureResult {
   count: number;
   remaining: number;
   lockedUntilMs: number;
+}
+
+export interface PayoutRecord {
+  transferReference: string;
+  mode: 'paystack' | 'test_escrow';
+  payoutStatus: string;
+  netSellerPayout: number;
+  recipientCode: string;
+  recordedAtMs: number;
 }
 
 export interface SealedCheckoutPayload {
@@ -49,6 +69,21 @@ export interface SealedCheckoutPayload {
   exp: number;
 }
 
+export interface CheckoutIdempotencyRecord {
+  mode: 'paystack' | 'test_escrow';
+  authorizationUrl?: string;
+  accessCode?: string;
+  orderId: string;
+  reference: string;
+  checkoutToken: string;
+  itemAmount: number;
+  deliveryFee: number;
+  buyerFee: number;
+  totalCharge: number;
+  sellerCommission: number;
+  netSellerPayout: number;
+}
+
 export interface SecurityStateStore {
   consumeRateLimit(
     key: string,
@@ -67,12 +102,31 @@ export interface SecurityStateStore {
     ownerBinding: string,
     ttlMs: number
   ): Promise<{ claimed: boolean; existingBinding?: string }>;
+  acquireOperationLock(
+    lockKey: string,
+    ownerToken: string,
+    ttlMs: number
+  ): Promise<boolean>;
+  releaseOperationLock(lockKey: string, ownerToken: string): Promise<void>;
+  recordWebhookDeliveryOnce(dedupeKey: string, ttlMs: number): Promise<boolean>;
   setWebhookEvent(
     reference: string,
     record: WebhookEventRecord,
     ttlMs: number
   ): Promise<void>;
   getWebhookEvent(reference: string): Promise<WebhookEventRecord | null>;
+  setCheckoutIdempotency(
+    key: string,
+    record: CheckoutIdempotencyRecord,
+    ttlMs: number
+  ): Promise<void>;
+  getCheckoutIdempotency(key: string): Promise<CheckoutIdempotencyRecord | null>;
+  setPayoutRecord(
+    orderId: string,
+    record: PayoutRecord,
+    ttlMs: number
+  ): Promise<void>;
+  getPayoutRecord(orderId: string): Promise<PayoutRecord | null>;
   setRefundRecord(orderId: string, refundRef: string, ttlMs: number): Promise<void>;
   getRefundRecord(orderId: string): Promise<string | null>;
 }
@@ -124,7 +178,11 @@ export class MemoryBoundedSecurityStore implements SecurityStateStore {
   private readonly rateLimits = new BoundedTtlMap<{ count: number; resetAtMs: number }>(10000);
   private readonly pinAttempts = new BoundedTtlMap<PinAttemptState>(5000);
   private readonly claimedRefs = new BoundedTtlMap<string>(10000);
+  private readonly opLocks = new BoundedTtlMap<string>(5000);
+  private readonly webhookDedupe = new BoundedTtlMap<string>(10000);
   private readonly webhooks = new BoundedTtlMap<WebhookEventRecord>(5000);
+  private readonly checkoutIdem = new BoundedTtlMap<CheckoutIdempotencyRecord>(5000);
+  private readonly payouts = new BoundedTtlMap<PayoutRecord>(5000);
   private readonly refunds = new BoundedTtlMap<string>(5000);
 
   async consumeRateLimit(
@@ -178,6 +236,14 @@ export class MemoryBoundedSecurityStore implements SecurityStateStore {
   ): Promise<PinFailureResult> {
     const nowMs = Date.now();
     const existing = this.pinAttempts.get(orderId, nowMs);
+    if (existing && existing.lockedUntilMs > nowMs) {
+      return {
+        locked: true,
+        count: existing.count,
+        remaining: 0,
+        lockedUntilMs: existing.lockedUntilMs,
+      };
+    }
     const nextCount = (existing ? existing.count : 0) + 1;
     const locked = nextCount >= maxAttempts;
     const lockedUntilMs = locked ? nowMs + lockoutMs : 0;
@@ -212,6 +278,34 @@ export class MemoryBoundedSecurityStore implements SecurityStateStore {
     return { claimed: true };
   }
 
+  async acquireOperationLock(
+    lockKey: string,
+    ownerToken: string,
+    ttlMs: number
+  ): Promise<boolean> {
+    const existing = this.opLocks.get(lockKey);
+    if (existing && existing !== ownerToken) {
+      return false;
+    }
+    this.opLocks.set(lockKey, ownerToken, ttlMs);
+    return true;
+  }
+
+  async releaseOperationLock(lockKey: string, ownerToken: string): Promise<void> {
+    const existing = this.opLocks.get(lockKey);
+    if (existing === ownerToken) {
+      this.opLocks.delete(lockKey);
+    }
+  }
+
+  async recordWebhookDeliveryOnce(dedupeKey: string, ttlMs: number): Promise<boolean> {
+    if (this.webhookDedupe.get(dedupeKey)) {
+      return false;
+    }
+    this.webhookDedupe.set(dedupeKey, '1', ttlMs);
+    return true;
+  }
+
   async setWebhookEvent(
     reference: string,
     record: WebhookEventRecord,
@@ -224,6 +318,30 @@ export class MemoryBoundedSecurityStore implements SecurityStateStore {
     return this.webhooks.get(reference) ?? null;
   }
 
+  async setCheckoutIdempotency(
+    key: string,
+    record: CheckoutIdempotencyRecord,
+    ttlMs: number
+  ): Promise<void> {
+    this.checkoutIdem.set(key, record, ttlMs);
+  }
+
+  async getCheckoutIdempotency(key: string): Promise<CheckoutIdempotencyRecord | null> {
+    return this.checkoutIdem.get(key) ?? null;
+  }
+
+  async setPayoutRecord(
+    orderId: string,
+    record: PayoutRecord,
+    ttlMs: number
+  ): Promise<void> {
+    this.payouts.set(orderId, record, ttlMs);
+  }
+
+  async getPayoutRecord(orderId: string): Promise<PayoutRecord | null> {
+    return this.payouts.get(orderId) ?? null;
+  }
+
   async setRefundRecord(orderId: string, refundRef: string, ttlMs: number): Promise<void> {
     this.refunds.set(orderId, refundRef, ttlMs);
   }
@@ -233,113 +351,230 @@ export class MemoryBoundedSecurityStore implements SecurityStateStore {
   }
 }
 
-function encodeRespCommand(args: string[]): Buffer {
-  const chunks: string[] = [`*${args.length}\r\n`];
+export type RespValue = string | number | null | RespValue[];
+
+export function encodeRespCommand(args: string[]): Buffer {
+  const chunks: Buffer[] = [Buffer.from(`*${args.length}\r\n`, 'utf8')];
   for (const arg of args) {
-    const byteLen = Buffer.byteLength(arg, 'utf8');
-    chunks.push(`$${byteLen}\r\n${arg}\r\n`);
+    const argBuf = Buffer.from(arg, 'utf8');
+    chunks.push(Buffer.from(`$${argBuf.length}\r\n`, 'utf8'));
+    chunks.push(argBuf);
+    chunks.push(Buffer.from('\r\n', 'utf8'));
   }
-  return Buffer.from(chunks.join(''), 'utf8');
+  return Buffer.concat(chunks);
 }
 
-function parseRespReply(buf: Buffer): { value: string | number | null; complete: boolean } {
-  const str = buf.toString('utf8');
-  const firstCrLf = str.indexOf('\r\n');
-  if (firstCrLf === -1) return { value: null, complete: false };
-  const prefix = str[0];
-  const line = str.slice(1, firstCrLf);
+export function parseRespReplyAt(
+  buf: Buffer,
+  offset = 0
+): { value: RespValue; nextOffset: number; complete: boolean } {
+  if (offset >= buf.length) {
+    return { value: null, nextOffset: offset, complete: false };
+  }
+  const crlfIndex = buf.indexOf('\r\n', offset);
+  if (crlfIndex === -1) {
+    return { value: null, nextOffset: offset, complete: false };
+  }
 
-  if (prefix === '+' || prefix === '-') {
-    if (prefix === '-') throw new Error(`Redis error: ${line}`);
-    return { value: line, complete: true };
+  const prefix = String.fromCharCode(buf[offset]);
+  const line = buf.subarray(offset + 1, crlfIndex).toString('utf8');
+
+  if (prefix === '+') {
+    return { value: line, nextOffset: crlfIndex + 2, complete: true };
+  }
+  if (prefix === '-') {
+    throw new Error(`Redis error: ${line}`);
   }
   if (prefix === ':') {
-    return { value: Number(line), complete: true };
+    return { value: Number(line), nextOffset: crlfIndex + 2, complete: true };
   }
   if (prefix === '$') {
     const len = Number(line);
-    if (len === -1) return { value: null, complete: true };
-    const start = firstCrLf + 2;
+    if (len === -1) {
+      return { value: null, nextOffset: crlfIndex + 2, complete: true };
+    }
+    const start = crlfIndex + 2;
     const end = start + len;
-    if (buf.length < end + 2) return { value: null, complete: false };
-    return { value: buf.subarray(start, end).toString('utf8'), complete: true };
+    if (buf.length < end + 2) {
+      return { value: null, nextOffset: offset, complete: false };
+    }
+    return {
+      value: buf.subarray(start, end).toString('utf8'),
+      nextOffset: end + 2,
+      complete: true,
+    };
   }
-  return { value: line, complete: true };
+  if (prefix === '*') {
+    const count = Number(line);
+    if (count === -1) {
+      return { value: null, nextOffset: crlfIndex + 2, complete: true };
+    }
+    const items: RespValue[] = [];
+    let cursor = crlfIndex + 2;
+    for (let i = 0; i < count; i++) {
+      const child = parseRespReplyAt(buf, cursor);
+      if (!child.complete) {
+        return { value: null, nextOffset: offset, complete: false };
+      }
+      items.push(child.value);
+      cursor = child.nextOffset;
+    }
+    return { value: items, nextOffset: cursor, complete: true };
+  }
+
+  return { value: line, nextOffset: crlfIndex + 2, complete: true };
 }
+
+const LUA_CONSUME_RATE_LIMIT = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
+return {count, ttl}
+`.trim();
+
+const LUA_RECORD_PIN_FAILURE = `
+local raw = redis.call('GET', KEYS[1])
+local count = 0
+local lockedUntil = 0
+local nowMs = tonumber(ARGV[1])
+local maxAttempts = tonumber(ARGV[2])
+local lockoutMs = tonumber(ARGV[3])
+local ttlMs = tonumber(ARGV[4])
+if raw then
+  local c, l = string.match(raw, "^(%d+):(%d+)$")
+  if c and l then
+    count = tonumber(c)
+    lockedUntil = tonumber(l)
+  end
+end
+if lockedUntil > nowMs then
+  return {1, count, lockedUntil}
+end
+count = count + 1
+local locked = 0
+if count >= maxAttempts then
+  locked = 1
+  lockedUntil = nowMs + lockoutMs
+else
+  lockedUntil = 0
+end
+redis.call('SET', KEYS[1], tostring(count) .. ':' .. tostring(lockedUntil), 'PX', ttlMs)
+return {locked, count, lockedUntil}
+`.trim();
+
+const LUA_CLAIM_REFERENCE = `
+local existing = redis.call('GET', KEYS[1])
+if not existing then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return {1, ARGV[1]}
+end
+if existing == ARGV[1] then
+  return {1, existing}
+end
+return {0, existing}
+`.trim();
+
+const LUA_RELEASE_LOCK = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`.trim();
 
 export class RedisSecurityStore implements SecurityStateStore {
   private readonly redisUrl: URL;
-  private readonly fallback = new MemoryBoundedSecurityStore();
+  private readonly timeoutMs: number;
 
-  constructor(redisUrl: string) {
+  constructor(redisUrl: string, timeoutMs = 2500) {
     this.redisUrl = new URL(redisUrl);
+    this.timeoutMs = timeoutMs;
   }
 
-  private async exec(args: string[]): Promise<string | number | null> {
+  private async exec(args: string[]): Promise<RespValue> {
     const isTls = this.redisUrl.protocol === 'rediss:';
     const host = this.redisUrl.hostname;
     const port = Number(this.redisUrl.port) || 6379;
     const password = decodeURIComponent(this.redisUrl.password || '');
     const username = decodeURIComponent(this.redisUrl.username || '');
 
-    return new Promise((resolve, reject) => {
-      const socket = isTls
-        ? tls.connect({ host, port, servername: host })
-        : net.connect({ host, port });
+    try {
+      return await new Promise<RespValue>((resolve, reject) => {
+        const socket = isTls
+          ? tls.connect({ host, port, servername: host })
+          : net.connect({ host, port });
 
-      let settled = false;
-      let buffer = Buffer.alloc(0);
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          socket.destroy();
-          reject(new Error('Redis command timeout'));
-        }
-      }, 2500);
-
-      const finish = (err?: Error, val?: string | number | null) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.end();
-        if (err) reject(err);
-        else resolve(val ?? null);
-      };
-
-      const sendMainCommand = () => {
-        socket.write(encodeRespCommand(args));
-      };
-
-      let awaitingAuth = Boolean(password);
-
-      socket.on('connect', () => {
-        if (password) {
-          const authArgs = username ? ['AUTH', username, password] : ['AUTH', password];
-          socket.write(encodeRespCommand(authArgs));
-        } else {
-          sendMainCommand();
-        }
-      });
-
-      socket.on('data', (chunk: Buffer) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        try {
-          const parsed = parseRespReply(buffer);
-          if (!parsed.complete) return;
-          if (awaitingAuth) {
-            awaitingAuth = false;
-            buffer = Buffer.alloc(0);
-            sendMainCommand();
-            return;
+        let settled = false;
+        let buffer = Buffer.alloc(0);
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            socket.destroy();
+            reject(new Error('Redis command timeout'));
           }
-          finish(undefined, parsed.value);
-        } catch (err) {
-          finish(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
+        }, this.timeoutMs);
 
-      socket.on('error', (err) => finish(err));
-    });
+        const finish = (err?: Error, val?: RespValue) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          socket.end();
+          if (err) reject(err);
+          else resolve(val ?? null);
+        };
+
+        const sendMainCommand = () => {
+          socket.write(encodeRespCommand(args));
+        };
+
+        let awaitingAuth = Boolean(password);
+
+        socket.on('connect', () => {
+          if (password) {
+            const authArgs = username ? ['AUTH', username, password] : ['AUTH', password];
+            socket.write(encodeRespCommand(authArgs));
+          } else {
+            sendMainCommand();
+          }
+        });
+
+        socket.on('data', (chunk: Buffer) => {
+          buffer = Buffer.concat([buffer, chunk]);
+          try {
+            const parsed = parseRespReplyAt(buffer, 0);
+            if (!parsed.complete) return;
+            if (awaitingAuth) {
+              awaitingAuth = false;
+              buffer = buffer.subarray(parsed.nextOffset);
+              sendMainCommand();
+              if (buffer.length > 0) {
+                const second = parseRespReplyAt(buffer, 0);
+                if (second.complete) {
+                  finish(undefined, second.value);
+                }
+              }
+              return;
+            }
+            finish(undefined, parsed.value);
+          } catch (err) {
+            finish(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+
+        socket.on('error', (err) => finish(err));
+      });
+    } catch (err) {
+      throw new SecurityStoreUnavailableError(
+        err instanceof Error
+          ? `Distributed security store error: ${err.message}`
+          : 'Distributed security store unavailable.'
+      );
+    }
   }
 
   async consumeRateLimit(
@@ -347,35 +582,39 @@ export class RedisSecurityStore implements SecurityStateStore {
     maxRequests: number,
     windowMs: number
   ): Promise<RateLimitResult> {
-    try {
-      const rKey = `bex:rl:${key}`;
-      const count = Number(await this.exec(['INCR', rKey]));
-      if (count === 1) {
-        await this.exec(['PEXPIRE', rKey, String(windowMs)]);
-      }
-      const ttlMs = Number(await this.exec(['PTTL', rKey]));
-      const retryAfterSeconds = Math.max(
-        1,
-        Math.ceil((ttlMs > 0 ? ttlMs : windowMs) / 1000)
-      );
-      return {
-        allowed: count <= maxRequests,
-        remaining: Math.max(0, maxRequests - count),
-        retryAfterSeconds,
-      };
-    } catch {
-      return this.fallback.consumeRateLimit(key, maxRequests, windowMs);
+    const rKey = `bex:rl:${key}`;
+    const reply = await this.exec([
+      'EVAL',
+      LUA_CONSUME_RATE_LIMIT,
+      '1',
+      rKey,
+      String(windowMs),
+    ]);
+    if (!Array.isArray(reply) || reply.length < 2) {
+      throw new SecurityStoreUnavailableError('Unexpected Redis rate limit reply.');
     }
+    const count = Number(reply[0]);
+    const ttlMs = Number(reply[1]);
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((ttlMs > 0 ? ttlMs : windowMs) / 1000)
+    );
+    return {
+      allowed: count <= maxRequests,
+      remaining: Math.max(0, maxRequests - count),
+      retryAfterSeconds,
+    };
   }
 
   async getPinLockout(orderId: string): Promise<PinAttemptState> {
-    try {
-      const raw = await this.exec(['GET', `bex:pin:${orderId}`]);
-      if (typeof raw !== 'string') return { count: 0, lockedUntilMs: 0 };
-      return JSON.parse(raw) as PinAttemptState;
-    } catch {
-      return this.fallback.getPinLockout(orderId);
-    }
+    const raw = await this.exec(['GET', `bex:pin:${orderId}`]);
+    if (typeof raw !== 'string') return { count: 0, lockedUntilMs: 0 };
+    const match = raw.match(/^(\d+):(\d+)$/);
+    if (!match) return { count: 0, lockedUntilMs: 0 };
+    return {
+      count: Number(match[1]),
+      lockedUntilMs: Number(match[2]),
+    };
   }
 
   async recordPinFailure(
@@ -383,37 +622,34 @@ export class RedisSecurityStore implements SecurityStateStore {
     maxAttempts: number,
     lockoutMs: number
   ): Promise<PinFailureResult> {
-    try {
-      const nowMs = Date.now();
-      const existing = await this.getPinLockout(orderId);
-      const nextCount = existing.count + 1;
-      const locked = nextCount >= maxAttempts;
-      const lockedUntilMs = locked ? nowMs + lockoutMs : 0;
-      const ttl = Math.max(lockoutMs, 60 * 60 * 1000);
-      await this.exec([
-        'SET',
-        `bex:pin:${orderId}`,
-        JSON.stringify({ count: nextCount, lockedUntilMs }),
-        'PX',
-        String(ttl),
-      ]);
-      return {
-        locked,
-        count: nextCount,
-        remaining: Math.max(0, maxAttempts - nextCount),
-        lockedUntilMs,
-      };
-    } catch {
-      return this.fallback.recordPinFailure(orderId, maxAttempts, lockoutMs);
+    const nowMs = Date.now();
+    const ttlMs = Math.max(lockoutMs, 60 * 60 * 1000);
+    const reply = await this.exec([
+      'EVAL',
+      LUA_RECORD_PIN_FAILURE,
+      '1',
+      `bex:pin:${orderId}`,
+      String(nowMs),
+      String(maxAttempts),
+      String(lockoutMs),
+      String(ttlMs),
+    ]);
+    if (!Array.isArray(reply) || reply.length < 3) {
+      throw new SecurityStoreUnavailableError('Unexpected Redis PIN counter reply.');
     }
+    const locked = Number(reply[0]) === 1;
+    const count = Number(reply[1]);
+    const lockedUntilMs = Number(reply[2]);
+    return {
+      locked,
+      count,
+      remaining: Math.max(0, maxAttempts - count),
+      lockedUntilMs,
+    };
   }
 
   async clearPinFailures(orderId: string): Promise<void> {
-    try {
-      await this.exec(['DEL', `bex:pin:${orderId}`]);
-    } catch {
-      await this.fallback.clearPinFailures(orderId);
-    }
+    await this.exec(['DEL', `bex:pin:${orderId}`]);
   }
 
   async claimPaymentReference(
@@ -421,19 +657,58 @@ export class RedisSecurityStore implements SecurityStateStore {
     ownerBinding: string,
     ttlMs: number
   ): Promise<{ claimed: boolean; existingBinding?: string }> {
-    try {
-      const key = `bex:ref:${reference}`;
-      const setOk = await this.exec(['SET', key, ownerBinding, 'PX', String(ttlMs), 'NX']);
-      if (setOk === 'OK') return { claimed: true };
-      const existing = await this.exec(['GET', key]);
-      if (existing === ownerBinding) return { claimed: true };
-      return {
-        claimed: false,
-        existingBinding: typeof existing === 'string' ? existing : undefined,
-      };
-    } catch {
-      return this.fallback.claimPaymentReference(reference, ownerBinding, ttlMs);
+    const reply = await this.exec([
+      'EVAL',
+      LUA_CLAIM_REFERENCE,
+      '1',
+      `bex:ref:${reference}`,
+      ownerBinding,
+      String(ttlMs),
+    ]);
+    if (!Array.isArray(reply) || reply.length < 2) {
+      throw new SecurityStoreUnavailableError('Unexpected Redis claim reply.');
     }
+    const ok = Number(reply[0]) === 1;
+    const binding = typeof reply[1] === 'string' ? reply[1] : undefined;
+    return ok ? { claimed: true } : { claimed: false, existingBinding: binding };
+  }
+
+  async acquireOperationLock(
+    lockKey: string,
+    ownerToken: string,
+    ttlMs: number
+  ): Promise<boolean> {
+    const reply = await this.exec([
+      'SET',
+      `bex:lock:${lockKey}`,
+      ownerToken,
+      'PX',
+      String(ttlMs),
+      'NX',
+    ]);
+    return reply === 'OK';
+  }
+
+  async releaseOperationLock(lockKey: string, ownerToken: string): Promise<void> {
+    await this.exec([
+      'EVAL',
+      LUA_RELEASE_LOCK,
+      '1',
+      `bex:lock:${lockKey}`,
+      ownerToken,
+    ]);
+  }
+
+  async recordWebhookDeliveryOnce(dedupeKey: string, ttlMs: number): Promise<boolean> {
+    const reply = await this.exec([
+      'SET',
+      `bex:whd:${dedupeKey}`,
+      '1',
+      'PX',
+      String(ttlMs),
+      'NX',
+    ]);
+    return reply === 'OK';
   }
 
   async setWebhookEvent(
@@ -441,44 +716,68 @@ export class RedisSecurityStore implements SecurityStateStore {
     record: WebhookEventRecord,
     ttlMs: number
   ): Promise<void> {
-    try {
-      await this.exec([
-        'SET',
-        `bex:wh:${reference}`,
-        JSON.stringify(record),
-        'PX',
-        String(ttlMs),
-      ]);
-    } catch {
-      await this.fallback.setWebhookEvent(reference, record, ttlMs);
-    }
+    await this.exec([
+      'SET',
+      `bex:wh:${reference}`,
+      JSON.stringify(record),
+      'PX',
+      String(ttlMs),
+    ]);
   }
 
   async getWebhookEvent(reference: string): Promise<WebhookEventRecord | null> {
-    try {
-      const raw = await this.exec(['GET', `bex:wh:${reference}`]);
-      if (typeof raw !== 'string') return null;
-      return JSON.parse(raw) as WebhookEventRecord;
-    } catch {
-      return this.fallback.getWebhookEvent(reference);
-    }
+    const raw = await this.exec(['GET', `bex:wh:${reference}`]);
+    if (typeof raw !== 'string') return null;
+    return JSON.parse(raw) as WebhookEventRecord;
+  }
+
+  async setCheckoutIdempotency(
+    key: string,
+    record: CheckoutIdempotencyRecord,
+    ttlMs: number
+  ): Promise<void> {
+    await this.exec([
+      'SET',
+      `bex:co:${key}`,
+      JSON.stringify(record),
+      'PX',
+      String(ttlMs),
+    ]);
+  }
+
+  async getCheckoutIdempotency(key: string): Promise<CheckoutIdempotencyRecord | null> {
+    const raw = await this.exec(['GET', `bex:co:${key}`]);
+    if (typeof raw !== 'string') return null;
+    return JSON.parse(raw) as CheckoutIdempotencyRecord;
+  }
+
+  async setPayoutRecord(
+    orderId: string,
+    record: PayoutRecord,
+    ttlMs: number
+  ): Promise<void> {
+    await this.exec([
+      'SET',
+      `bex:pay:${orderId}`,
+      JSON.stringify(record),
+      'PX',
+      String(ttlMs),
+    ]);
+  }
+
+  async getPayoutRecord(orderId: string): Promise<PayoutRecord | null> {
+    const raw = await this.exec(['GET', `bex:pay:${orderId}`]);
+    if (typeof raw !== 'string') return null;
+    return JSON.parse(raw) as PayoutRecord;
   }
 
   async setRefundRecord(orderId: string, refundRef: string, ttlMs: number): Promise<void> {
-    try {
-      await this.exec(['SET', `bex:rfd:${orderId}`, refundRef, 'PX', String(ttlMs)]);
-    } catch {
-      await this.fallback.setRefundRecord(orderId, refundRef, ttlMs);
-    }
+    await this.exec(['SET', `bex:rfd:${orderId}`, refundRef, 'PX', String(ttlMs)]);
   }
 
   async getRefundRecord(orderId: string): Promise<string | null> {
-    try {
-      const raw = await this.exec(['GET', `bex:rfd:${orderId}`]);
-      return typeof raw === 'string' ? raw : null;
-    } catch {
-      return this.fallback.getRefundRecord(orderId);
-    }
+    const raw = await this.exec(['GET', `bex:rfd:${orderId}`]);
+    return typeof raw === 'string' ? raw : null;
   }
 }
 

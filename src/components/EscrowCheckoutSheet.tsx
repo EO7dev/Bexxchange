@@ -111,7 +111,8 @@ export interface FinalizeEscrowOrderPayload {
   paymentProvider: PaymentProvider;
   paymentReference: string;
   handoffPin: string;
-  handoffPinHash: string;
+  handoffPinHash?: string;
+  alreadyCommitted?: boolean;
 }
 
 export interface ResumedEscrowReceipt {
@@ -152,6 +153,7 @@ export function EscrowCheckoutSheet({
   >('test_bank_transfer');
   const [checkoutSession, setCheckoutSession] =
     React.useState<CheckoutInitResponse | null>(null);
+  const [fundedPin, setFundedPin] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
 
@@ -162,6 +164,7 @@ export function EscrowCheckoutSheet({
       setStep('funded');
       setFulfillmentMethod(resumedReceipt.fulfillmentMethod);
       setDeliveryAddress(resumedReceipt.deliveryAddress);
+      setFundedPin(resumedReceipt.handoffPin);
       setCheckoutSession({
         mode: 'paystack',
         orderId: resumedReceipt.orderId,
@@ -172,8 +175,6 @@ export function EscrowCheckoutSheet({
         totalCharge: resumedReceipt.listing.price,
         sellerCommission: 0,
         netSellerPayout: resumedReceipt.listing.price,
-        handoffPin: resumedReceipt.handoffPin,
-        handoffPinHash: '',
       });
       setErrorMsg('');
       return;
@@ -185,6 +186,7 @@ export function EscrowCheckoutSheet({
     setMeetupWindow(MEETUP_WINDOWS[0]);
     setTestChannel('test_bank_transfer');
     setCheckoutSession(null);
+    setFundedPin('');
     setErrorMsg('');
   }, [open, listing?.id, resumedReceipt]);
 
@@ -259,7 +261,10 @@ export function EscrowCheckoutSheet({
       }
 
       const srv = verified.session;
+      const resolvedPin = srv?.handoffPin ?? '';
+      setFundedPin(resolvedPin);
       await onFinalizeOrder({
+        alreadyCommitted: Boolean(verified.orderCommitted),
         orderId: srv?.orderId ?? checkoutSession.orderId,
         listing: activeListing,
         fulfillmentMethod: srv?.fulfillmentMethod ?? fulfillmentMethod,
@@ -274,8 +279,7 @@ export function EscrowCheckoutSheet({
         netSellerPayout: srv?.netSellerPayout ?? checkoutSession.netSellerPayout,
         paymentProvider: verified.mode,
         paymentReference: verified.reference,
-        handoffPin: srv?.handoffPin ?? checkoutSession.handoffPin,
-        handoffPinHash: srv?.handoffPinHash ?? checkoutSession.handoffPinHash,
+        handoffPin: resolvedPin,
       });
 
       clearPendingPaystackCheckout();
@@ -290,12 +294,12 @@ export function EscrowCheckoutSheet({
   };
 
   const handleCopyPin = async () => {
-    if (!checkoutSession?.handoffPin) return;
+    if (!fundedPin) return;
     try {
-      await navigator.clipboard.writeText(checkoutSession.handoffPin);
+      await navigator.clipboard.writeText(fundedPin);
       toast.success('6-digit handoff PIN copied.');
     } catch {
-      toast.info(`Your 6-digit PIN is ${checkoutSession.handoffPin}`);
+      toast.info(`Your 6-digit PIN is ${fundedPin}`);
     }
   };
 
@@ -653,7 +657,7 @@ export function EscrowCheckoutSheet({
                   Your Private 6-Digit Handoff PIN
                 </span>
                 <div className="text-3xl font-heading font-bold tracking-[0.22em] text-foreground tabular-nums">
-                  {checkoutSession.handoffPin}
+                  {fundedPin}
                 </div>
                 <Button
                   type="button"

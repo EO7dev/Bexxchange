@@ -89,7 +89,7 @@ service cloud.firestore {
         && isValidId(data.orderId)
         && isValidId(data.buyerId)
         && isValidId(data.sellerId)
-        && data.pin is string && data.pin.size() == 6
+        && data.pin is string && data.pin.matches('^[0-9]{6}$')
         && data.createdAt is timestamp;
     }
 
@@ -277,6 +277,67 @@ service cloud.firestore {
         && (!('answeredAt' in data) || data.answeredAt is timestamp);
     }
 
+    function isValidAdminEscrowTransition() {
+      return (
+        (
+          'escrowStatus' in existing()
+          && existing().status == 'reserved'
+          && !(existing().escrowStatus in ['released', 'refunded'])
+          && (
+            (
+              existing().escrowStatus == 'funded'
+              && incoming().status == 'reserved'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['escrowStatus', 'escrowStageUpdatedAt', 'updatedAt'])
+              && (
+                (incoming().escrowStatus == 'ready_for_pickup' && (!('fulfillmentMethod' in existing()) || existing().fulfillmentMethod == 'hub_pickup'))
+                || (incoming().escrowStatus == 'out_for_delivery' && existing().fulfillmentMethod == 'local_delivery')
+              )
+            )
+            ||
+            (
+              existing().escrowStatus in ['funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed']
+              && incoming().escrowStatus == 'disputed'
+              && incoming().status == 'reserved'
+              && 'disputeReason' in incoming()
+              && incoming().disputeReason is string
+              && incoming().disputeReason.size() >= 3
+              && incoming().diff(existing()).affectedKeys().hasOnly(['escrowStatus', 'disputeReason', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'])
+            )
+            ||
+            (
+              existing().escrowStatus in ['funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed', 'disputed']
+              && incoming().escrowStatus == 'released'
+              && incoming().status == 'completed'
+              && 'transferReference' in incoming()
+              && incoming().transferReference is string
+              && incoming().transferReference.size() >= 3
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'escrowStatus', 'transferReference', 'escrowStageUpdatedAt', 'updatedAt'])
+              && getAfter(/databases/$(database)/documents/listings/$(existing().listingId)).data.status == 'sold'
+            )
+            ||
+            (
+              existing().escrowStatus in ['funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed', 'disputed']
+              && incoming().escrowStatus == 'refunded'
+              && incoming().status == 'cancelled'
+              && 'refundReference' in incoming()
+              && incoming().refundReference is string
+              && incoming().refundReference.size() >= 3
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'escrowStatus', 'refundReference', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'])
+              && getAfter(/databases/$(database)/documents/listings/$(existing().listingId)).data.status == 'verified'
+              && getAfter(/databases/$(database)/documents/listings/$(existing().listingId)).data.buyerId == ''
+            )
+          )
+        )
+        ||
+        (
+          !('escrowStatus' in existing())
+          && existing().status == 'reserved'
+          && incoming().status in ['completed', 'cancelled']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        )
+      );
+    }
+
     // --- Collection Rules ---
     match /test/connection {
       allow get: if true;
@@ -344,7 +405,8 @@ service cloud.firestore {
         && incoming().orderId == orderId
         && incoming().buyerId == request.auth.uid
         && incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isValidId(orderId) && isAdmin();
     }
 
     match /listings/{listingId} {
@@ -416,17 +478,17 @@ service cloud.firestore {
               'status', 'buyerId', 'buyerName', 'updatedAt'
             ]))
           ||
-          // Action 4: Buyer, Seller, or Admin (releasing escrow) marks reserved item as sold
+          // Action 4: Admin (releasing escrow) marks reserved item as sold
           (existing().status == 'reserved'
-            && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid || isAdmin())
+            && isAdmin()
             && incoming().status == 'sold'
             && incoming().buyerId == existing().buyerId
             && incoming().buyerName == existing().buyerName
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
           ||
-          // Action 5: Buyer, Seller, or Admin (refunding escrow) cancels reservation (returns to verified)
+          // Action 5: Admin (refunding escrow) cancels reservation (returns to verified)
           (existing().status == 'reserved'
-            && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid || isAdmin())
+            && isAdmin()
             && incoming().status == 'verified'
             && incoming().buyerId == ''
             && incoming().buyerName == ''
@@ -507,7 +569,14 @@ service cloud.firestore {
         && incoming().buyerId == request.auth.uid
         && incoming().buyerId != incoming().sellerId
         && incoming().status == 'reserved'
-        && (!('escrowStatus' in incoming()) || (incoming().escrowStatus == 'funded' && 'paymentReference' in incoming() && incoming().paymentReference is string && incoming().paymentReference.size() >= 6))
+        && 'escrowStatus' in incoming()
+        && incoming().escrowStatus == 'funded'
+        && 'paymentReference' in incoming()
+        && incoming().paymentReference is string
+        && incoming().paymentReference.size() >= 6
+        && 'handoffPinHash' in incoming()
+        && incoming().handoffPinHash is string
+        && incoming().handoffPinHash.matches('^hmac_v1:[a-f0-9]{64}$')
         && (!('transferReference' in incoming()) || incoming().transferReference == '')
         && (!('refundReference' in incoming()) || incoming().refundReference == '')
         && (!('escrowStageUpdatedAt' in incoming()) || incoming().escrowStageUpdatedAt == request.time)
@@ -526,43 +595,36 @@ service cloud.firestore {
         && incoming().sellerId == existing().sellerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && (!('escrowStageUpdatedAt' in incoming().diff(existing()).affectedKeys()) || incoming().escrowStageUpdatedAt == request.time)
+        && !(existing().status in ['completed', 'cancelled'])
+        && (!('escrowStatus' in existing()) || !(existing().escrowStatus in ['released', 'refunded']))
         && (
-          // Admin manages escrow fulfillment, dispute resolution, refunds, and payout release
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'escrowStatus', 'transferReference', 'refundReference',
-            'disputeReason', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'
-          ]))
+          (isAdmin() && isValidAdminEscrowTransition())
           ||
-          (
-            !(existing().status in ['completed', 'cancelled'])
-            && (!('escrowStatus' in existing()) || !(existing().escrowStatus in ['released', 'refunded']))
-            && (
-              // Buyer confirms physical receipt of local delivery (does NOT release funds directly; marks handoff_confirmed)
-              (existing().buyerId == request.auth.uid
-                && 'escrowStatus' in existing()
-                && existing().escrowStatus == 'out_for_delivery'
-                && incoming().escrowStatus == 'handoff_confirmed'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['escrowStatus', 'escrowStageUpdatedAt', 'updatedAt']))
-              ||
-              // Buyer freezes escrow by reporting an issue / opening dispute before payout release
-              (existing().buyerId == request.auth.uid
-                && 'escrowStatus' in existing()
-                && existing().escrowStatus in ['funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed']
-                && incoming().escrowStatus == 'disputed'
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'escrowStatus', 'disputeReason', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'
-                ]))
-              ||
-              // Legacy non-escrow orders without escrowStatus
-              (existing().status == 'reserved'
-                && !('escrowStatus' in existing())
-                && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid)
-                && incoming().status in ['completed', 'cancelled']
-                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-            )
-          )
+          (existing().buyerId == request.auth.uid
+            && 'escrowStatus' in existing()
+            && existing().escrowStatus == 'out_for_delivery'
+            && incoming().escrowStatus == 'handoff_confirmed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['escrowStatus', 'escrowStageUpdatedAt', 'updatedAt']))
+          ||
+          (existing().buyerId == request.auth.uid
+            && 'escrowStatus' in existing()
+            && existing().escrowStatus in ['funded', 'ready_for_pickup', 'out_for_delivery', 'handoff_confirmed']
+            && incoming().escrowStatus == 'disputed'
+            && 'disputeReason' in incoming()
+            && incoming().disputeReason is string
+            && incoming().disputeReason.size() >= 3
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'escrowStatus', 'disputeReason', 'disputeNotes', 'escrowStageUpdatedAt', 'updatedAt'
+            ]))
+          ||
+          (existing().status == 'reserved'
+            && !('escrowStatus' in existing())
+            && (existing().buyerId == request.auth.uid || existing().sellerId == request.auth.uid)
+            && incoming().status in ['completed', 'cancelled']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
-      allow delete: if isValidId(orderId) && isAdmin();
+      allow delete: if false;
     }
 
     match /listingQuestions/{questionId} {

@@ -23,6 +23,102 @@ export const ESCROW_OVERDUE_HOURS = {
   handoff_confirmed: 24,
 } as const;
 
+export const TERMINAL_ESCROW_STATUSES: readonly CoreEscrowStatus[] = [
+  'released',
+  'refunded',
+];
+
+export const ACTIVE_ESCROW_STATUSES: readonly CoreEscrowStatus[] = [
+  'funded',
+  'ready_for_pickup',
+  'out_for_delivery',
+  'handoff_confirmed',
+];
+
+export type EscrowTransitionActor = 'buyer' | 'admin';
+
+export function validateEscrowTransition(
+  fromStatus: CoreEscrowStatus | string | undefined,
+  toStatus: CoreEscrowStatus,
+  actor: EscrowTransitionActor,
+  fulfillmentMethod: CoreFulfillmentMethod
+): { ok: true } | { ok: false; error: string } {
+  if (!fromStatus || fromStatus === 'awaiting_payment') {
+    return { ok: false, error: 'Order is not in a funded escrow state.' };
+  }
+  if (fromStatus === 'released' || fromStatus === 'refunded') {
+    return {
+      ok: false,
+      error: `Escrow is already settled (${fromStatus}) and cannot transition to ${toStatus}.`,
+    };
+  }
+
+  switch (toStatus) {
+    case 'ready_for_pickup':
+      if (actor !== 'admin') {
+        return { ok: false, error: 'Only verified campus admins can mark hub pickup readiness.' };
+      }
+      if (fromStatus !== 'funded') {
+        return { ok: false, error: `Cannot mark ready_for_pickup from ${fromStatus}.` };
+      }
+      if (fulfillmentMethod !== 'hub_pickup') {
+        return { ok: false, error: 'Local delivery orders cannot move to ready_for_pickup.' };
+      }
+      return { ok: true };
+
+    case 'out_for_delivery':
+      if (actor !== 'admin') {
+        return { ok: false, error: 'Only verified campus admins can dispatch local delivery.' };
+      }
+      if (fromStatus !== 'funded') {
+        return { ok: false, error: `Cannot mark out_for_delivery from ${fromStatus}.` };
+      }
+      if (fulfillmentMethod !== 'local_delivery') {
+        return { ok: false, error: 'Campus hub pickup orders cannot move to out_for_delivery.' };
+      }
+      return { ok: true };
+
+    case 'handoff_confirmed':
+      if (actor !== 'buyer') {
+        return { ok: false, error: 'Only the buyer can confirm physical delivery receipt.' };
+      }
+      if (fromStatus !== 'out_for_delivery') {
+        return { ok: false, error: 'Delivery confirmation is only valid while out_for_delivery.' };
+      }
+      return { ok: true };
+
+    case 'disputed':
+      if (
+        fromStatus !== 'funded' &&
+        fromStatus !== 'ready_for_pickup' &&
+        fromStatus !== 'out_for_delivery' &&
+        fromStatus !== 'handoff_confirmed'
+      ) {
+        return { ok: false, error: `Cannot open dispute from ${fromStatus}.` };
+      }
+      return { ok: true };
+
+    case 'released':
+    case 'refunded':
+      if (actor !== 'admin') {
+        return { ok: false, error: `Only verified campus admins can transition escrow to ${toStatus}.` };
+      }
+      if (
+        fromStatus !== 'funded' &&
+        fromStatus !== 'ready_for_pickup' &&
+        fromStatus !== 'out_for_delivery' &&
+        fromStatus !== 'handoff_confirmed' &&
+        fromStatus !== 'disputed'
+      ) {
+        return { ok: false, error: `Cannot settle order from ${fromStatus}.` };
+      }
+      return { ok: true };
+
+    default:
+      return { ok: false, error: `Unsupported escrow target state: ${toStatus}.` };
+  }
+}
+
 export interface CalculatedEscrowAmounts {
   itemAmount: number;
   deliveryFee: number;

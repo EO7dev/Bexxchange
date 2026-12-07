@@ -50,8 +50,6 @@ export interface CheckoutInitResponse {
   totalCharge: number;
   sellerCommission: number;
   netSellerPayout: number;
-  handoffPin: string;
-  handoffPinHash: string;
 }
 
 export interface VerifiedCheckoutSessionData {
@@ -66,11 +64,11 @@ export interface VerifiedCheckoutSessionData {
   sellerCommission: number;
   netSellerPayout: number;
   handoffPin: string;
-  handoffPinHash: string;
 }
 
 export interface VerifyPaymentResponse {
   verified: boolean;
+  orderCommitted?: boolean;
   mode: PaymentProvider;
   reference: string;
   paidAmountNaira?: number;
@@ -78,8 +76,15 @@ export interface VerifyPaymentResponse {
   session?: VerifiedCheckoutSessionData;
 }
 
+export interface TransitionEscrowResponse {
+  updated: boolean;
+  orderId: string;
+  escrowStatus: 'ready_for_pickup' | 'out_for_delivery' | 'handoff_confirmed' | 'disputed';
+}
+
 export interface ReleaseEscrowResponse {
   released: boolean;
+  orderCommitted?: boolean;
   mode: PaymentProvider;
   transferReference: string;
   payoutStatus?: string;
@@ -88,6 +93,7 @@ export interface ReleaseEscrowResponse {
 
 export interface RefundEscrowResponse {
   refunded: boolean;
+  orderCommitted?: boolean;
   mode: PaymentProvider;
   refundReference: string;
   note?: string;
@@ -145,6 +151,7 @@ export async function initializeEscrowCheckout(payload: {
   fulfillmentMethod: FulfillmentMethod;
   deliveryAddress: string;
   meetupWindow: string;
+  idempotencyKey?: string;
 }): Promise<CheckoutInitResponse> {
   const headers = await getBearerHeaders();
   const res = await fetch('/api/escrow/checkout', {
@@ -185,12 +192,30 @@ export async function verifyEscrowPayment(payload: {
   return data;
 }
 
+export async function transitionEscrowOrder(payload: {
+  orderId: string;
+  nextStage: 'ready_for_pickup' | 'out_for_delivery' | 'handoff_confirmed' | 'disputed';
+  disputeReason?: string;
+  disputeNotes?: string;
+}): Promise<TransitionEscrowResponse> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/escrow/transition', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as TransitionEscrowResponse & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to update escrow order stage.');
+  }
+  return data;
+}
+
 export async function releaseEscrowPayout(payload: {
   orderId: string;
   enteredPin: string;
-  expectedPinHash: string;
-  netSellerPayout: number;
-  recipientCode?: string;
   bypassPinForDispute?: boolean;
 }): Promise<ReleaseEscrowResponse> {
   const headers = await getBearerHeaders();

@@ -36,6 +36,7 @@ import {
   refundEscrowPayment,
   releaseEscrowPayout,
   resolveSellerBankAccount,
+  transitionEscrowOrder,
   verifyEscrowPayment,
 } from './lib/escrowApi';
 import { createCompactThumbnail } from './lib/imageUpload';
@@ -1216,6 +1217,18 @@ const QUESTIONS_PAGE_SIZE = 25;
         await handleSignIn();
         return;
       }
+      if (payload.alreadyCommitted) {
+        if (payload.handoffPin) {
+          setBuyerPins((prev) => ({ ...prev, [payload.orderId]: payload.handoffPin }));
+        }
+        setPublicListings((prev) =>
+          prev.filter((item) => item.id !== payload.listing.id)
+        );
+        void fetchCatalogPage({ reset: true });
+        toast.success('Payment locked in escrow. Save your 6-digit handoff PIN.');
+        return;
+      }
+
       const buyerName = formatShortHandle(user);
       const batch = writeBatch(db);
 
@@ -1248,7 +1261,7 @@ const QUESTIONS_PAGE_SIZE = 25;
         escrowStatus: 'funded',
         paymentProvider: payload.paymentProvider,
         paymentReference: payload.paymentReference,
-        handoffPinHash: payload.handoffPinHash,
+        handoffPinHash: payload.handoffPinHash || '',
         transferReference: '',
         refundReference: '',
         disputeReason: '',
@@ -1361,9 +1374,9 @@ const QUESTIONS_PAGE_SIZE = 25;
 
         const orderId = srv?.orderId ?? generateDocId('ord');
         const handoffPin = srv?.handoffPin ?? '';
-        const handoffPinHash = srv?.handoffPinHash ?? '';
 
         await handleFinalizeEscrowOrder({
+          alreadyCommitted: Boolean(verified.orderCommitted),
           orderId,
           listing: targetListing,
           fulfillmentMethod,
@@ -1377,7 +1390,6 @@ const QUESTIONS_PAGE_SIZE = 25;
           paymentProvider: verified.mode,
           paymentReference: verified.reference,
           handoffPin,
-          handoffPinHash,
         });
 
         clearPendingPaystackCheckout();
@@ -1443,16 +1455,15 @@ const QUESTIONS_PAGE_SIZE = 25;
 
   const handleConfirmDelivery = async (order: Order) => {
     try {
-      await updateDoc(doc(db, 'orders', order.id), {
-        escrowStatus: 'handoff_confirmed',
-        escrowStageUpdatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      await transitionEscrowOrder({
+        orderId: order.id,
+        nextStage: 'handoff_confirmed',
       });
       toast.success('Delivery confirmed. Share your 6-digit PIN with admin/rider to finalize payout.');
     } catch (err) {
-      reportFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`, {
-        notifyUser: true,
-      });
+      toast.error(
+        err instanceof Error ? err.message : 'Unable to confirm delivery receipt.'
+      );
     }
   };
 
@@ -1462,18 +1473,17 @@ const QUESTIONS_PAGE_SIZE = 25;
     notes: string
   ) => {
     try {
-      await updateDoc(doc(db, 'orders', order.id), {
-        escrowStatus: 'disputed',
+      await transitionEscrowOrder({
+        orderId: order.id,
+        nextStage: 'disputed',
         disputeReason: reason,
         disputeNotes: notes,
-        escrowStageUpdatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
       toast.success('Escrow frozen. Campus admin will review your report before any payout.');
     } catch (err) {
-      reportFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`, {
-        notifyUser: true,
-      });
+      toast.error(
+        err instanceof Error ? err.message : 'Unable to freeze escrow dispute.'
+      );
     }
   };
 
@@ -1483,10 +1493,9 @@ const QUESTIONS_PAGE_SIZE = 25;
   ) => {
     if (!user || !isAdmin) return;
     try {
-      await updateDoc(doc(db, 'orders', order.id), {
-        escrowStatus: nextStage,
-        escrowStageUpdatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      await transitionEscrowOrder({
+        orderId: order.id,
+        nextStage,
       });
       void refreshAdminWorkspace();
       toast.success(
@@ -1495,9 +1504,9 @@ const QUESTIONS_PAGE_SIZE = 25;
           : 'Marked dispatched with local courier.'
       );
     } catch (err) {
-      reportFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`, {
-        notifyUser: true,
-      });
+      toast.error(
+        err instanceof Error ? err.message : 'Unable to update escrow fulfillment stage.'
+      );
     }
   };
 
@@ -1507,20 +1516,17 @@ const QUESTIONS_PAGE_SIZE = 25;
     bypassPinForDispute = false
   ) => {
     if (!user || !isAdmin) return;
-    const payoutProfile = await ensureSellerPayoutLoaded(order.sellerId);
-    const recipientCode = payoutProfile?.recipientCode;
-    const netPayout =
-      order.netSellerPayout ??
-      Math.round((order.itemAmount ?? order.price) * (1 - ESCROW_FEES.sellerCommissionRate));
-
     const res = await releaseEscrowPayout({
       orderId: order.id,
       enteredPin,
-      expectedPinHash: order.handoffPinHash || '',
-      netSellerPayout: netPayout,
-      recipientCode,
       bypassPinForDispute,
     });
+
+    if (res.orderCommitted) {
+      void refreshAdminWorkspace();
+      toast.success(res.payoutNote || 'Escrow payout released to seller.');
+      return;
+    }
 
     const batch = writeBatch(db);
     batch.update(doc(db, 'orders', order.id), {
@@ -1561,6 +1567,18 @@ const QUESTIONS_PAGE_SIZE = 25;
       paymentProvider: order.paymentProvider || 'test_escrow',
       reason: cleanNote,
     });
+
+    if (refundRes.orderCommitted) {
+      void Promise.all([
+        fetchCatalogPage({ reset: true }),
+        refreshAdminWorkspace(),
+      ]);
+      toast.success(
+        refundRes.note ||
+          'Buyer refund processed and item returned to verified inventory.'
+      );
+      return;
+    }
 
     const batch = writeBatch(db);
     batch.update(doc(db, 'orders', order.id), {
